@@ -468,7 +468,7 @@ struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
         props.setStorageParameters (o);
         auto* s = props.getUserSettings();
 
-        formats.addDefaultFormats();
+        addDefaultFormatsToManager (formats);
         if (auto xml = s->getXmlValue ("plugins")) list.recreateFromXml (*xml);
         auto saved = s->getXmlValue ("audio");
         devices.initialise (64, 64, saved.get(), true);
