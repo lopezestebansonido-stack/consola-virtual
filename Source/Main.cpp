@@ -1,7 +1,30 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 using namespace juce;
 
-static constexpr int numStrips = 4, maxBlock = 8192;
+static constexpr int numStrips = 8, maxBlock = 8192, numSlots = 8, stripWidth = 160;
+static const Colour bg (0xff0f1116), panel (0xff1a1e26), accent (0xff19c3b1), empty (0xff232833);
+
+struct Look : LookAndFeel_V4
+{
+    Look()
+    {
+        setColour (ResizableWindow::backgroundColourId, bg);
+        setColour (TextButton::buttonColourId, empty);
+        setColour (ComboBox::backgroundColourId, bg);
+        setColour (ComboBox::outlineColourId, empty);
+        setColour (PopupMenu::backgroundColourId, panel);
+        setColour (PopupMenu::highlightedBackgroundColourId, accent.darker());
+        setColour (Slider::trackColourId, accent);
+        setColour (Slider::thumbColourId, Colours::whitesmoke);
+        setColour (Slider::textBoxOutlineColourId, Colours::transparentBlack);
+    }
+};
+
+struct Slot : TextButton
+{
+    std::function<void (bool)> onSlot;
+    void clicked (const ModifierKeys& m) override { if (onSlot) onSlot (m.isPopupMenu()); }
+};
 
 struct PluginWindow : DocumentWindow
 {
@@ -22,7 +45,7 @@ struct Strip : Component
     Strip (int n, AudioPluginFormatManager& f, KnownPluginList& l, AudioDeviceManager& d)
         : formats (f), list (l), devices (d)
     {
-        name.setText ("Canal " + String (n + 1), dontSendNotification);
+        name.setText ("Rack " + String (n + 1), dontSendNotification);
         fader.setSliderStyle (Slider::LinearVertical);
         fader.setRange (-60.0, 10.0, 0.1);
         fader.setTextValueSuffix (" dB");
@@ -37,10 +60,15 @@ struct Strip : Component
         solo.onClick = [this] { soloed = solo.getToggleState(); };
         input.onChange  = [this] { inCh = input.getSelectedId() - 2; };
         output.onChange = [this] { outCh = (output.getSelectedId() - 2) * 2; };
-        add.onClick = [this] { showAddMenu(); };
-        inserts.onClick = [this] { showInsertMenu(); };
+        stereo.onClick = [this] { isStereo = stereo.getToggleState(); };
+        for (int i = 0; i < numSlots; ++i)
+        {
+            slots[i].onSlot = [this, i] (bool right) { slotClicked (i, right); };
+            addAndMakeVisible (slots[i]);
+        }
+        updateSlots();
 
-        for (auto* c : std::initializer_list<Component*> { &name, &input, &add, &inserts, &fader, &mute, &solo, &output })
+        for (auto* c : std::initializer_list<Component*> { &name, &input, &stereo, &fader, &mute, &solo, &output })
             addAndMakeVisible (c);
     }
 
@@ -85,7 +113,8 @@ struct Strip : Component
         scratch.clear();
         const int i = inCh;
         if (isPositiveAndBelow (i, numIn))
-            for (int c = 0; c < 2; ++c) scratch.copyFrom (c, 0, in[i], n);
+            for (int c = 0; c < 2; ++c)
+                scratch.copyFrom (c, 0, in[isStereo && i + c < numIn ? i + c : i], n);
 
         for (auto& p : plugins)
         {
@@ -107,57 +136,32 @@ struct Strip : Component
                 FloatVectorOperations::add (out[o + c], scratch.getReadPointer (c), n);
     }
 
-    void showAddMenu()
+    void updateSlots()
     {
-        auto types = list.getTypes();
-        PopupMenu m;
-        KnownPluginList::addToMenu (m, types, KnownPluginList::sortByManufacturer);
-        if (types.isEmpty()) m.addItem (1, "Primero escanea tus VST3", false);
-
-        m.showMenuAsync (PopupMenu::Options().withTargetComponent (add), [this, types] (int r)
+        for (int i = 0; i < numSlots; ++i)
         {
-            const int index = KnownPluginList::getIndexChosenByMenu (types, r);
-            if (index < 0) return;
-            String error;
-            auto p = formats.createPluginInstance (types[index], rate, block, error);
-            if (p == nullptr)
-            {
-                AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "No se pudo cargar", error);
-                return;
-            }
-            p->prepareToPlay (rate, block);
-            const ScopedLock sl (lock);
-            windows.push_back (nullptr);
-            plugins.push_back (std::move (p));
-            inserts.setButtonText ("Inserts (" + String ((int) plugins.size()) + ")");
-        });
+            const bool used = i < (int) plugins.size();
+            slots[i].setButtonText (used ? plugins[(size_t) i]->getName() : String ("+"));
+            slots[i].setColour (TextButton::buttonColourId,
+                                ! used ? empty : plugins[(size_t) i]->isSuspended() ? Colour (0xff6b5520) : accent.darker (0.7f));
+        }
     }
 
-    void showInsertMenu()
+    void slotClicked (int index, bool right)
     {
-        PopupMenu m;
-        for (int i = 0; i < (int) plugins.size(); ++i)
-        {
-            PopupMenu sub;
-            sub.addItem (1 + i * 3, "Abrir");
-            sub.addItem (2 + i * 3, "Bypass / activar");
-            sub.addItem (3 + i * 3, "Quitar");
-            m.addSubMenu (plugins[(size_t) i]->getName(), sub);
-        }
-        m.showMenuAsync (PopupMenu::Options().withTargetComponent (inserts), [this] (int r)
-        {
-            if (r <= 0) return;
-            const auto i = (size_t) ((r - 1) / 3);
-            const int action = (r - 1) % 3;
-            if (i >= plugins.size()) return;
+        const auto i = (size_t) index;
+        if (i >= plugins.size()) { showAddMenu (index); return; }
+        if (! right) { openPlugin (i); return; }
 
-            if (action == 0)
-            {
-                if (windows[i] == nullptr) windows[i] = std::make_unique<PluginWindow> (*plugins[i]);
-                windows[i]->setVisible (true);
-                windows[i]->toFront (true);
-            }
-            else if (action == 1)
+        PopupMenu m;
+        m.addItem (1, "Abrir");
+        m.addItem (2, "Bypass / activar");
+        m.addItem (3, "Quitar");
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (slots[index]), [this, i] (int r)
+        {
+            if (r <= 0 || i >= plugins.size()) return;
+            if (r == 1) { openPlugin (i); return; }
+            if (r == 2)
             {
                 const ScopedLock sl (lock);
                 plugins[i]->suspendProcessing (! plugins[i]->isSuspended());
@@ -166,34 +170,77 @@ struct Strip : Component
             {
                 windows.erase (windows.begin() + (long) i);
                 std::unique_ptr<AudioPluginInstance> old;
-                {
-                    const ScopedLock sl (lock);
-                    old = std::move (plugins[i]);
-                    plugins.erase (plugins.begin() + (long) i);
-                }
-                inserts.setButtonText ("Inserts (" + String ((int) plugins.size()) + ")");
+                const ScopedLock sl (lock);
+                old = std::move (plugins[i]);
+                plugins.erase (plugins.begin() + (long) i);
             }
+            updateSlots();
+        });
+    }
+
+    void openPlugin (size_t i)
+    {
+        if (windows[i] == nullptr) windows[i] = std::make_unique<PluginWindow> (*plugins[i]);
+        windows[i]->setVisible (true);
+        windows[i]->toFront (true);
+    }
+
+    void showAddMenu (int slot)
+    {
+        auto types = list.getTypes();
+        PopupMenu m;
+        KnownPluginList::addToMenu (m, types, KnownPluginList::sortByManufacturer);
+        if (types.isEmpty()) m.addItem (1, "Primero escanea tus VST3", false);
+
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (slots[slot]), [this, types] (int r)
+        {
+            const int index = KnownPluginList::getIndexChosenByMenu (types, r);
+            if (index < 0 || (int) plugins.size() >= numSlots) return;
+            String error;
+            auto p = formats.createPluginInstance (types[index], rate, block, error);
+            if (p == nullptr)
+            {
+                AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "No se pudo cargar", error);
+                return;
+            }
+            p->prepareToPlay (rate, block);
+            {
+                const ScopedLock sl (lock);
+                windows.push_back (nullptr);
+                plugins.push_back (std::move (p));
+            }
+            updateSlots();
         });
     }
 
     void paint (Graphics& g) override
     {
-        g.setColour (Colours::black.withAlpha (0.3f));
-        g.fillRoundedRectangle (getLocalBounds().reduced (2).toFloat(), 6.0f);
-        g.setColour (Colours::limegreen);
-        const float h = (float) fader.getHeight() * jlimit (0.0f, 1.0f, (Decibels::gainToDecibels (level.load()) + 60.0f) / 60.0f);
-        g.fillRect (10.0f, (float) fader.getBottom() - h, 8.0f, h);
+        auto r = getLocalBounds().reduced (3).toFloat();
+        g.setColour (panel);
+        g.fillRoundedRectangle (r, 8.0f);
+        g.setColour (accent);
+        g.fillRect (r.getX() + 8.0f, r.getY(), r.getWidth() - 16.0f, 3.0f);
+
+        auto m = Rectangle<float> ((float) getWidth() - 26.0f, (float) fader.getY(), 10.0f, (float) fader.getHeight() - 20.0f);
+        g.setColour (bg);
+        g.fillRect (m);
+        const float db = Decibels::gainToDecibels (level.load());
+        g.setColour (db > -3.0f ? Colours::red : db > -12.0f ? Colours::yellow : Colours::limegreen);
+        g.fillRect (m.removeFromBottom (m.getHeight() * jlimit (0.0f, 1.0f, (db + 60.0f) / 60.0f)));
     }
 
     void resized() override
     {
-        auto r = getLocalBounds().reduced (8);
-        for (auto* c : std::initializer_list<Component*> { &name, &input, &add, &inserts })
-            c->setBounds (r.removeFromTop (30).reduced (0, 2));
-        output.setBounds (r.removeFromBottom (30).reduced (0, 2));
+        auto r = getLocalBounds().reduced (10);
+        name.setBounds (r.removeFromTop (24));
+        input.setBounds (r.removeFromTop (28).reduced (0, 2));
+        stereo.setBounds (r.removeFromTop (24));
+        for (auto& s : slots) s.setBounds (r.removeFromTop (30).reduced (0, 2));
+        output.setBounds (r.removeFromBottom (28).reduced (0, 2));
         auto b = r.removeFromBottom (30);
         mute.setBounds (b.removeFromLeft (b.getWidth() / 2).reduced (2));
         solo.setBounds (b.reduced (2));
+        r.removeFromRight (22);
         fader.setBounds (r);
     }
 
@@ -225,7 +272,10 @@ private:
     Label name;
     ComboBox input, output;
     Slider fader;
-    TextButton add { "+ VST3" }, inserts { "Inserts (0)" }, mute { "Mute" }, solo { "Solo" };
+    Slot slots[numSlots];
+    ToggleButton stereo { "Estereo" };
+    std::atomic<bool> isStereo { false };
+    TextButton mute { "Mute" }, solo { "Solo" };
 };
 
 struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
@@ -244,7 +294,9 @@ struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
         devices.initialise (64, 64, saved.get(), true);
 
         for (int i = 0; i < numStrips; ++i)
-            addAndMakeVisible (strips.add (new Strip (i, formats, list, devices)));
+            rack.addAndMakeVisible (strips.add (new Strip (i, formats, list, devices)));
+        view.setViewedComponent (&rack, false);
+        addAndMakeVisible (view);
 
         audioButton.onClick = [this]
         {
@@ -267,12 +319,23 @@ struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
         };
         addAndMakeVisible (audioButton);
         addAndMakeVisible (scanButton);
+        panelButton.onClick = [this]
+        {
+            auto* d = devices.getCurrentAudioDevice();
+            if (d != nullptr && d->hasControlPanel())
+            {
+                if (d->showControlPanel()) { devices.closeAudioDevice(); devices.restartLastAudioDevice(); }
+            }
+            else AlertWindow::showMessageBoxAsync (MessageBoxIconType::InfoIcon, "ASIO",
+                                                   "Primero elige ASIO y ASIO4ALL en Audio / dispositivos.");
+        };
+        addAndMakeVisible (panelButton);
 
         devices.addChangeListener (this);
         for (auto* st : strips) st->refreshIO();
         devices.addAudioCallback (this);
         startTimerHz (20);
-        setSize (numStrips * 190, 600);
+        setSize (numStrips * stripWidth, 700);
     }
 
     ~Console() override
@@ -309,21 +372,27 @@ struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
         auto top = r.removeFromTop (40);
         audioButton.setBounds (top.removeFromLeft (160).reduced (5));
         scanButton.setBounds (top.removeFromLeft (160).reduced (5));
-        const int w = r.getWidth() / numStrips;
-        for (auto* s : strips) s->setBounds (r.removeFromLeft (w));
+        panelButton.setBounds (top.removeFromLeft (160).reduced (5));
+        view.setBounds (r);
+        rack.setSize (numStrips * stripWidth, jmax (660, r.getHeight() - view.getScrollBarThickness()));
+        auto area = rack.getLocalBounds();
+        for (auto* s : strips) s->setBounds (area.removeFromLeft (stripWidth));
     }
 
     ApplicationProperties props;
     AudioDeviceManager devices;
     AudioPluginFormatManager formats;
     KnownPluginList list;
+    Component rack;
+    Viewport view;
     OwnedArray<Strip> strips;
+    TextButton panelButton { "Panel ASIO" };
     TextButton audioButton { "Audio / dispositivos" }, scanButton { "Escanear VST3" };
 };
 
 struct MainWindow : DocumentWindow
 {
-    MainWindow() : DocumentWindow ("Consola Virtual", Colour (0xff202428), DocumentWindow::allButtons)
+    MainWindow() : DocumentWindow ("Consola Virtual", bg, DocumentWindow::allButtons)
     {
         setUsingNativeTitleBar (true);
         setContentOwned (new Console(), true);
@@ -338,8 +407,9 @@ struct App : JUCEApplication
 {
     const String getApplicationName() override    { return "Consola Virtual"; }
     const String getApplicationVersion() override { return "0.1.0"; }
-    void initialise (const String&) override      { window = std::make_unique<MainWindow>(); }
-    void shutdown() override                      { window = nullptr; }
+    void initialise (const String&) override      { LookAndFeel::setDefaultLookAndFeel (&look); window = std::make_unique<MainWindow>(); }
+    void shutdown() override                      { window = nullptr; LookAndFeel::setDefaultLookAndFeel (nullptr); }
+    Look look;
     std::unique_ptr<MainWindow> window;
 };
 
