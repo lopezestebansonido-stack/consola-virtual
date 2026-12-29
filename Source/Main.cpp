@@ -19,6 +19,16 @@ struct Look : LookAndFeel_V4
         setColour (Slider::thumbColourId, Colours::whitesmoke);
         setColour (Slider::textBoxOutlineColourId, Colours::transparentBlack);
     }
+    void drawLinearSlider (Graphics& g, int x, int y, int w, int h, float pos, float lo, float hi,
+                           Slider::SliderStyle style, Slider& sl) override
+    {
+        if (style != Slider::LinearVertical) { LookAndFeel_V4::drawLinearSlider (g, x, y, w, h, pos, lo, hi, style, sl); return; }
+        const float cx = (float) x + (float) w * 0.5f;
+        g.setColour (Colour (0xff3a4250));
+        g.fillRoundedRectangle (cx - 3.0f, (float) y, 6.0f, (float) h, 3.0f);
+        g.setColour (Colours::whitesmoke);
+        g.fillRoundedRectangle (cx - 16.0f, pos - 8.0f, 32.0f, 16.0f, 3.0f);
+    }
 };
 
 struct Slot : TextButton
@@ -51,7 +61,10 @@ struct Strip : Component
         : bus (n < numInputs ? -1 : n - numInputs), formats (f), list (l), devices (d)
     {
         name.setButtonText (bus < 0 ? "Canal " + String (n + 1) : String (bus == 2 ? "Main" : bus == 1 ? "Bus 2" : "Bus 1"));
-        name.onClick = [this] { if (onSelect) onSelect(); };
+        name.onSlot = [this] (bool right) { if (right) showNameMenu(); else if (onSelect) onSelect(); };
+        const uint32 colours[] { 0xff19c3b1, 0xff19c3b1, 0xff8b7cf6, 0xff8b7cf6, 0xfff2a93b, 0xfff2a93b,
+                                 0xffe86a92, 0xffe86a92, 0xff4aa8ff, 0xff4aa8ff, 0xffe8ebf0 };
+        colour = Colour (colours[n]);
         outCh = bus == 2 ? 0 : bus == 0 ? 2 : -1;
         fader.setSliderStyle (Slider::LinearVertical);
         fader.setRange (-60.0, 10.0, 0.1);
@@ -70,9 +83,8 @@ struct Strip : Component
         solo.setColour (TextButton::buttonOnColourId, Colours::orange);
         mute.onClick = [this] { muted = mute.getToggleState(); };
         solo.onClick = [this] { soloed = solo.getToggleState(); };
-        input.onChange  = [this] { inCh = input.getSelectedId() - 2; };
-        output.onChange = [this] { outCh = (output.getSelectedId() - 2) * 2; };
-        stereo.onClick = [this] { isStereo = stereo.getToggleState(); };
+        input.onChange  = [this] { pick (input.getSelectedId(), inCh, isStereo); };
+        output.onChange = [this] { pick (output.getSelectedId(), outCh, outStereo); };
         for (int i = 0; i < numSlots; ++i)
         {
             slots[i].onSlot = [this, i] (bool right) { slotClicked (i, right); };
@@ -93,9 +105,9 @@ struct Strip : Component
             preButton.setButtonText (pre[view - 1] ? "PRE" : "POST");
         };
 
-        for (auto* c : std::initializer_list<Component*> { &name, &input, &stereo, &fader, &mute, &solo, &output })
+        for (auto* c : std::initializer_list<Component*> { &name, &input, &fader, &mute, &solo, &output })
             addAndMakeVisible (c);
-        for (auto* c : std::initializer_list<Component*> { &input, &stereo, &solo }) c->setVisible (bus < 0);
+        for (auto* c : std::initializer_list<Component*> { &input, &solo }) c->setVisible (bus < 0);
         output.setVisible (bus >= 0);
         setView (0);
     }
@@ -115,45 +127,113 @@ struct Strip : Component
 
     void updateEq()
     {
-        for (int b = 0; b < 5; ++b)
+        for (int b = 0; b < 8; ++b)
         {
             const double f = jmin ((double) freq[b], rate * 0.45);
             const float g = Decibels::decibelsToGain (boost[b]);
-            coef[b] = b == 0 ? IIRCoefficients::makeHighPass (rate, f)
-                    : b == 1 ? IIRCoefficients::makeLowShelf (rate, f, 0.707, g)
-                    : b == 4 ? IIRCoefficients::makeHighShelf (rate, f, 0.707, g)
-                             : IIRCoefficients::makePeakFilter (rate, f, 1.0, g);
-            for (auto& ch : filters) ch[b].setCoefficients (coef[b]);
+            IIRCoefficients c (1, 0, 0, 1, 0, 0);
+            if (b == 0)                { if (lowCut)  c = IIRCoefficients::makeHighPass (rate, f); }
+            else if (b == 7)           { if (highCut) c = IIRCoefficients::makeLowPass (rate, f); }
+            else if (b == 1 && lShelf) c = IIRCoefficients::makeLowShelf (rate, f, 0.707, g);
+            else if (b == 6 && hShelf) c = IIRCoefficients::makeHighShelf (rate, f, 0.707, g);
+            else                       c = IIRCoefficients::makePeakFilter (rate, f, q[b], g);
+            coef[b] = c;
+            for (auto& ch : filters) ch[b].setCoefficients (c);
         }
     }
+    void resetEq()
+    {
+        const float f[] { 100, 80, 200, 600, 1500, 4000, 12000, 10000 };
+        for (int b = 0; b < 8; ++b) { freq[b] = f[b]; boost[b] = 0.0f; q[b] = 1.0f; }
+        lowCut = highCut = false;
+        lShelf = hShelf = true;
+        mix = 1.0f;
+        updateEq();
+    }
+    double sampleRate() const { return rate; }
     String title() const { return name.getButtonText(); }
-    float freq[5] { 20, 120, 400, 3000, 10000 }, boost[5] {};
-    IIRCoefficients coef[5];
+    float freq[8] { 100, 80, 200, 600, 1500, 4000, 12000, 10000 }, boost[8] {}, q[8] { 1, 1, 1, 1, 1, 1, 1, 1 };
+    bool lowCut = false, highCut = false, lShelf = true, hShelf = true;
+    std::atomic<float> mix { 1.0f };
+    IIRCoefficients coef[8];
     std::atomic<bool> eqOn { true };
 
-    // Rellena entradas y salidas según los canales activos del dispositivo
+    // ids: 1 = ninguno, 2+i = mono, 1000+i = par estereo
+    static void pick (int id, std::atomic<int>& ch, std::atomic<bool>& st)
+    {
+        st = id >= 1000;
+        ch = id >= 1000 ? id - 1000 : id - 2;
+    }
+
+    static void fill (ComboBox& box, const StringArray& names, const BigInteger& activeBits, int ch, bool st)
+    {
+        StringArray active;
+        for (int i = 0; i < names.size(); ++i)
+            if (activeBits[i]) active.add (names[i]);
+        box.clear (dontSendNotification);
+        box.addItem ("Ninguna", 1);
+        box.addSectionHeading ("Mono");
+        for (int i = 0; i < active.size(); ++i) box.addItem (active[i], 2 + i);
+        if (active.size() > 1) box.addSectionHeading ("Estereo");
+        for (int i = 0; i + 1 < active.size(); i += 2)
+            box.addItem (active[i] + " + " + active[i + 1], 1000 + i);
+        const int wanted = ch < 0 ? 1 : st ? 1000 + ch : 2 + ch;
+        box.setSelectedId (box.indexOfItemId (wanted) >= 0 ? wanted : 1, dontSendNotification);
+    }
+
+    // La eleccion guardada se conserva aunque falte la interfaz
     void refreshIO()
     {
-        input.clear (dontSendNotification);
-        output.clear (dontSendNotification);
-        input.addItem ("Sin entrada", 1);
-        output.addItem ("Sin salida", 1);
+        auto* dev = devices.getCurrentAudioDevice();
+        if (dev == nullptr) return;
+        fill (input, dev->getInputChannelNames(), dev->getActiveInputChannels(), inCh, isStereo);
+        fill (output, dev->getOutputChannelNames(), dev->getActiveOutputChannels(), outCh, outStereo);
+    }
 
-        if (auto* dev = devices.getCurrentAudioDevice())
+    void showNameMenu()
+    {
+        const StringArray names { "Turquesa", "Morado", "Naranjo", "Rosado", "Azul", "Verde", "Rojo", "Amarillo", "Blanco" };
+        const uint32 values[] { 0xff19c3b1, 0xff8b7cf6, 0xfff2a93b, 0xffe86a92, 0xff4aa8ff,
+                                0xff4cd66b, 0xffe5484d, 0xfff5d90a, 0xffe8ebf0 };
+        PopupMenu m, cm;
+        for (int i = 0; i < names.size(); ++i) cm.addColouredItem (10 + i, names[i], Colour (values[i]));
+        m.addItem (1, "Cambiar nombre...");
+        m.addSubMenu ("Color", cm);
+        std::vector<uint32> v (std::begin (values), std::end (values));
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (name), [this, v] (int r)
         {
-            auto ins = dev->getInputChannelNames();
-            auto outs = dev->getOutputChannelNames();
-            int k = 0;
-            for (int i = 0; i < ins.size(); ++i)
-                if (dev->getActiveInputChannels()[i]) input.addItem (ins[i], 2 + k++);
-            StringArray active;
-            for (int i = 0; i < outs.size(); ++i)
-                if (dev->getActiveOutputChannels()[i]) active.add (outs[i]);
-            for (int i = 0; i < active.size(); i += 2)
-                output.addItem (active[i] + (i + 1 < active.size() ? " / " + active[i + 1] : ""), 2 + i / 2);
-        }
-        input.setSelectedId (inCh + 2 <= input.getNumItems() ? inCh + 2 : 1, sendNotificationSync);
-        output.setSelectedId (outCh / 2 + 2 <= output.getNumItems() ? outCh / 2 + 2 : 1, sendNotificationSync);
+            if (r >= 10) { colour = Colour (v[(size_t) (r - 10)]); repaint(); return; }
+            if (r != 1) return;
+            auto* w = new AlertWindow ("Nombre del canal", "", MessageBoxIconType::NoIcon);
+            w->addTextEditor ("n", title());
+            w->addButton ("Aceptar", 1, KeyPress (KeyPress::returnKey));
+            w->addButton ("Cancelar", 0, KeyPress (KeyPress::escapeKey));
+            w->enterModalState (true, ModalCallbackFunction::create ([this, w] (int ok)
+            {
+                const auto text = w->getTextEditorContents ("n").trim();
+                if (ok == 1 && text.isNotEmpty()) { name.setButtonText (text); if (onSelect) onSelect(); }
+            }), true);
+        });
+    }
+
+    void save (PropertiesFile& f, const String& key)
+    {
+        f.setValue (key + "name", title());
+        f.setValue (key + "colour", colour.toString());
+        f.setValue (key + "in", inCh.load());
+        f.setValue (key + "inSt", isStereo.load());
+        f.setValue (key + "out", outCh.load());
+        f.setValue (key + "outSt", outStereo.load());
+    }
+
+    void load (PropertiesFile& f, const String& key)
+    {
+        name.setButtonText (f.getValue (key + "name", title()));
+        colour = Colour::fromString (f.getValue (key + "colour", colour.toString()));
+        inCh = f.getIntValue (key + "in", inCh);
+        isStereo = f.getBoolValue (key + "inSt", false);
+        outCh = f.getIntValue (key + "out", outCh);
+        outStereo = f.getBoolValue (key + "outSt", bus >= 0);
     }
 
     void prepare (double sr, int bs)
@@ -178,7 +258,13 @@ struct Strip : Component
             else if (isPositiveAndBelow (i, numIn))
                 scratch.copyFrom (c, 0, in[isStereo && i + c < numIn ? i + c : i], n);
             if (eqOn)
+            {
+                dry.copyFrom (c, 0, scratch, c, 0, n);
                 for (auto& f : filters[c]) f.processSamples (scratch.getWritePointer (c), n);
+                const float wet = mix;
+                scratch.applyGain (c, 0, n, wet);
+                scratch.addFrom (c, 0, dry, c, 0, n, 1.0f - wet);
+            }
         }
 
         for (auto& p : plugins)
@@ -215,8 +301,12 @@ struct Strip : Component
             level = peak * g;
             const int o = outCh;
             for (int c = 0; c < 2; ++c)
-                if (o >= 0 && o + c < numOut)
-                    FloatVectorOperations::add (out[o + c], scratch.getReadPointer (c), n);
+            {
+                const int dest = outStereo ? o + c : o;   // mono suma L y R
+                if (o >= 0 && dest < numOut)
+                    FloatVectorOperations::addWithMultiply (out[dest], scratch.getReadPointer (c),
+                                                            outStereo ? 1.0f : 0.5f, n);
+            }
         }
     }
 
@@ -302,8 +392,13 @@ struct Strip : Component
         auto r = getLocalBounds().reduced (3).toFloat();
         g.setColour (panel);
         g.fillRoundedRectangle (r, 8.0f);
-        g.setColour (accent);
-        g.fillRect (r.getX() + 8.0f, r.getY(), r.getWidth() - 16.0f, 3.0f);
+        g.setColour (colour);
+        g.fillRect (r.getX() + 8.0f, r.getY(), r.getWidth() - 16.0f, 4.0f);
+        if (bus >= 0)
+        {
+            g.setColour (Colours::grey);
+            g.drawText ("Mezcla", input.getBounds(), Justification::centred);
+        }
 
         auto m = Rectangle<float> ((float) getWidth() - 26.0f, (float) fader.getY(), 10.0f, (float) fader.getHeight() - 20.0f);
         g.setColour (bg);
@@ -318,7 +413,6 @@ struct Strip : Component
         auto r = getLocalBounds().reduced (10);
         name.setBounds (r.removeFromTop (24));
         input.setBounds (r.removeFromTop (28).reduced (0, 2));
-        stereo.setBounds (r.removeFromTop (24));
         for (auto& s : slots) s.setBounds (r.removeFromTop (30).reduced (0, 2));
         auto route = r.removeFromBottom (30);
         output.setBounds (route.reduced (0, 2));
@@ -350,8 +444,12 @@ private:
     std::atomic<bool> muted { false };
     double rate = 48000.0;
     int block = maxBlock;
-    TextButton name, toMain { "M" }, toB1 { "B1" }, toB2 { "B2" }, preButton { "PRE" };
-    IIRFilter filters[2][5];
+    Slot name;
+    Colour colour;
+    std::atomic<bool> outStereo { true };
+    TextButton toMain { "M" }, toB1 { "B1" }, toB2 { "B2" }, preButton { "PRE" };
+    IIRFilter filters[2][8];
+    AudioBuffer<float> dry { 2, maxBlock };
     double db[3] {};
     int view = 0;
     std::atomic<float> send[2] { 1.0f, 1.0f };
@@ -360,7 +458,6 @@ private:
     ComboBox input, output;
     Slider fader;
     Slot slots[numSlots];
-    ToggleButton stereo { "Estereo" };
     std::atomic<bool> isStereo { false };
     TextButton mute { "Mute" }, solo { "Solo" };
 };
@@ -369,56 +466,144 @@ struct EqPanel : Component
 {
     EqPanel()
     {
-        const char* names[] { "Pasa altos", "Graves", "Medios bajos", "Medios altos", "Agudos" };
-        for (int b = 0; b < 5; ++b)
+        const char* ids[] { "LC", "L", "1", "2", "3", "4", "H", "HC" };
+        for (int b = 1; b < 7; ++b)
         {
-            label[b].setText (names[b], dontSendNotification);
-            freq[b].setRange (20.0, 18000.0, 1.0);
-            freq[b].setSkewFactorFromMidPoint (800.0);
-            freq[b].setTextValueSuffix (" Hz");
-            boost[b].setRange (-15.0, 15.0, 0.1);
-            boost[b].setTextValueSuffix (" dB");
-            freq[b].onValueChange = boost[b].onValueChange = [this, b]
-            {
-                if (target == nullptr) return;
-                target->freq[b] = (float) freq[b].getValue();
-                target->boost[b] = (float) boost[b].getValue();
-                target->updateEq();
-                repaint();
-            };
-            addAndMakeVisible (label[b]);
-            addAndMakeVisible (freq[b]);
-            if (b > 0) addAndMakeVisible (boost[b]);
+            band[b].setButtonText (ids[b]);
+            band[b].setColour (TextButton::buttonOnColourId, accent.darker());
+            band[b].onClick = [this, b] { selected = b; refresh(); };
+            addAndMakeVisible (band[b]);
         }
-        on.onClick = [this] { if (target != nullptr) target->eqOn = on.getToggleState(); };
-        addAndMakeVisible (on);
-        addAndMakeVisible (heading);
+        setup (gain, -15.0, 15.0, 0.1, " dB", "Ganancia");
+        setup (width, 0.3, 10.0, 0.01, "", "Q");
+        setup (freq, 20.0, 20000.0, 1.0, " Hz", "Frecuencia");
+        setup (lcFreq, 20.0, 1000.0, 1.0, " Hz", "");
+        setup (hcFreq, 1000.0, 20000.0, 1.0, " Hz", "");
+        setup (mix, 0.0, 100.0, 1.0, " %", "Mix");
+        gain.onValueChange   = [this] { change ([this] { target->boost[selected] = (float) gain.getValue(); }); };
+        width.onValueChange  = [this] { change ([this] { target->q[selected] = (float) width.getValue(); }); };
+        freq.onValueChange   = [this] { change ([this] { target->freq[selected] = (float) freq.getValue(); }); };
+        lcFreq.onValueChange = [this] { change ([this] { target->freq[0] = (float) lcFreq.getValue(); }); };
+        hcFreq.onValueChange = [this] { change ([this] { target->freq[7] = (float) hcFreq.getValue(); }); };
+        mix.onValueChange    = [this] { change ([this] { target->mix = (float) mix.getValue() / 100.0f; }); };
+
+        on.onClick    = [this] { change ([this] { target->eqOn = on.getToggleState(); }); };
+        lc.onClick    = [this] { change ([this] { target->lowCut = lc.getToggleState(); }); };
+        hc.onClick    = [this] { change ([this] { target->highCut = hc.getToggleState(); }); };
+        shelf.onClick = [this] { change ([this] { (selected == 1 ? target->lShelf : target->hShelf) = shelf.getToggleState(); }); refresh(); };
+        reset.onClick = [this] { if (target != nullptr) { target->resetEq(); refresh(); } };
+        for (auto* c : std::initializer_list<Component*> { &on, &lc, &hc, &shelf, &reset, &heading })
+            addAndMakeVisible (c);
     }
 
-    void setTarget (Strip* s)
+    void setup (Slider& s, double lo, double hi, double step, const String& suffix, const String& text)
     {
-        target = s;
-        heading.setText ("Ecualizador - " + s->title(), dontSendNotification);
-        on.setToggleState (s->eqOn, dontSendNotification);
-        for (int b = 0; b < 5; ++b)
+        s.setRange (lo, hi, step);
+        if (lo >= 20.0) s.setSkewFactorFromMidPoint (std::sqrt (lo * hi));
+        s.setTextValueSuffix (suffix);
+        s.setTextBoxStyle (Slider::TextBoxRight, false, 80, 20);
+        addAndMakeVisible (s);
+        if (text.isNotEmpty())
         {
-            freq[b].setValue (s->freq[b], dontSendNotification);
-            boost[b].setValue (s->boost[b], dontSendNotification);
+            auto* l = labels.add (new Label ({}, text));
+            addAndMakeVisible (l);
+            l->attachToComponent (&s, true);
         }
+    }
+
+    void change (const std::function<void()>& edit)
+    {
+        if (target == nullptr) return;
+        edit();
+        target->updateEq();
         repaint();
+    }
+
+    void setTarget (Strip* s) { target = s; refresh(); }
+
+    void refresh()
+    {
+        if (target == nullptr) return;
+        heading.setText ("Ecualizador - " + target->title(), dontSendNotification);
+        on.setToggleState (target->eqOn, dontSendNotification);
+        lc.setToggleState (target->lowCut, dontSendNotification);
+        hc.setToggleState (target->highCut, dontSendNotification);
+        for (int b = 1; b < 7; ++b) band[b].setToggleState (b == selected, dontSendNotification);
+        const bool edge = selected == 1 || selected == 6;
+        const bool isShelf = edge && (selected == 1 ? target->lShelf : target->hShelf);
+        shelf.setVisible (edge);
+        shelf.setToggleState (isShelf, dontSendNotification);
+        width.setEnabled (! isShelf);
+        gain.setValue (target->boost[selected], dontSendNotification);
+        width.setValue (target->q[selected], dontSendNotification);
+        freq.setValue (target->freq[selected], dontSendNotification);
+        lcFreq.setValue (target->freq[0], dontSendNotification);
+        hcFreq.setValue (target->freq[7], dontSendNotification);
+        mix.setValue (target->mix * 100.0f, dontSendNotification);
+        repaint();
+    }
+
+    float xFor (double f) const { return (float) curve.getX() + (float) (std::log10 (f / 20.0) / 3.0) * (float) curve.getWidth(); }
+    float yFor (double dB) const { return (float) curve.getCentreY() - (float) (jlimit (-18.0, 18.0, dB) / 36.0) * (float) curve.getHeight(); }
+    Point<float> node (int b) const { return { xFor (target->freq[b]), yFor (b == 0 || b == 7 ? 0.0 : target->boost[b]) }; }
+
+    void mouseDown (const MouseEvent& e) override
+    {
+        dragging = -1;
+        if (target == nullptr || ! curve.contains (e.getPosition())) return;
+        float best = 20.0f;
+        for (int b = 0; b < 8; ++b)
+        {
+            if ((b == 0 && ! target->lowCut) || (b == 7 && ! target->highCut)) continue;
+            const float d = node (b).getDistanceFrom (e.position);
+            if (d < best) { best = d; dragging = b; }
+        }
+        if (dragging > 0 && dragging < 7) { selected = dragging; refresh(); }
+    }
+
+    void mouseDrag (const MouseEvent& e) override
+    {
+        if (target == nullptr || dragging < 0) return;
+        const double pos = jlimit (0.0, 1.0, (e.position.x - curve.getX()) / (double) curve.getWidth());
+        target->freq[dragging] = (float) (20.0 * std::pow (1000.0, pos));
+        if (dragging == 0) target->freq[0] = jmin (target->freq[0], 1000.0f);
+        if (dragging == 7) target->freq[7] = jmax (target->freq[7], 1000.0f);
+        if (dragging > 0 && dragging < 7)
+            target->boost[dragging] = jlimit (-15.0f, 15.0f, (curve.getCentreY() - e.position.y) * 36.0f / curve.getHeight());
+        target->updateEq();
+        refresh();
+    }
+
+    void mouseWheelMove (const MouseEvent&, const MouseWheelDetails& w) override
+    {
+        change ([this, &w] { target->q[selected] = jlimit (0.3f, 10.0f, target->q[selected] * (1.0f + w.deltaY)); });
+        refresh();
     }
 
     void paint (Graphics& g) override
     {
         g.fillAll (panel);
-        g.setColour (bg);
+        g.setColour (Colours::black);
         g.fillRect (curve);
+        g.setFont (11.0f);
+        for (double f : { 20.0, 30.0, 40.0, 50.0, 60.0, 80.0, 100.0, 200.0, 300.0, 400.0, 600.0, 1000.0,
+                          2000.0, 3000.0, 4000.0, 6000.0, 10000.0, 20000.0 })
+        {
+            g.setColour (empty);
+            g.drawVerticalLine ((int) xFor (f), (float) curve.getY(), (float) curve.getBottom());
+            g.setColour (Colours::grey);
+            g.drawText (f < 1000 ? String ((int) f) : String ((int) (f / 1000)) + "K",
+                        (int) xFor (f) - 18, curve.getBottom(), 36, 14, Justification::centred);
+        }
+        g.setColour (empty);
+        for (int d = -12; d <= 12; d += 6) g.drawHorizontalLine ((int) yFor (d), (float) curve.getX(), (float) curve.getRight());
         if (target == nullptr) return;
-        Path path;
-        for (int x = 0; x < curve.getWidth(); ++x)
+
+        Path line;
+        for (int x = 0; x <= curve.getWidth(); x += 2)
         {
             const double f = 20.0 * std::pow (1000.0, x / (double) curve.getWidth());
-            const auto z = std::polar (1.0, -MathConstants<double>::twoPi * f / 48000.0);
+            const auto z = std::polar (1.0, -MathConstants<double>::twoPi * f / target->sampleRate());
             double mag = 1.0;
             for (auto& c : target->coef)
             {
@@ -426,36 +611,62 @@ struct EqPanel : Component
                 mag *= std::abs (((double) k[0] + (double) k[1] * z + (double) k[2] * z * z)
                                  / (1.0 + (double) k[3] * z + (double) k[4] * z * z));
             }
-            const float y = curve.getCentreY() - (float) jlimit (-18.0, 18.0, Decibels::gainToDecibels (mag)) * curve.getHeight() / 36.0f;
-            if (x == 0) path.startNewSubPath ((float) curve.getX(), y);
-            else        path.lineTo ((float) (curve.getX() + x), y);
+            const float y = yFor (Decibels::gainToDecibels (mag));
+            if (x == 0) line.startNewSubPath ((float) curve.getX(), y);
+            else        line.lineTo ((float) (curve.getX() + x), y);
         }
-        g.setColour (accent);
-        g.strokePath (path, PathStrokeType (2.5f));
+        Path area (line);
+        area.lineTo (xFor (20000.0), yFor (0));
+        area.lineTo (xFor (20.0), yFor (0));
+        area.closeSubPath();
+        const Colour c (target->eqOn ? Colour (0xfff2a93b) : Colours::grey);
+        g.setColour (c.withAlpha (0.2f));
+        g.fillPath (area);
+        g.setColour (c);
+        g.strokePath (line, PathStrokeType (2.0f));
+
+        const char* ids[] { "LC", "L", "1", "2", "3", "4", "H", "HC" };
+        for (int b = 0; b < 8; ++b)
+        {
+            if ((b == 0 && ! target->lowCut) || (b == 7 && ! target->highCut)) continue;
+            const auto p = node (b);
+            g.setColour (b == selected ? accent : Colours::lightgrey);
+            g.drawEllipse (p.x - 11.0f, p.y - 11.0f, 22.0f, 22.0f, b == selected ? 3.0f : 1.5f);
+            g.drawText (ids[b], (int) p.x - 11, (int) p.y - 11, 22, 22, Justification::centred);
+        }
     }
 
     void resized() override
     {
         auto r = getLocalBounds().reduced (8);
-        auto top = r.removeFromTop (24);
-        on.setBounds (top.removeFromRight (120));
+        auto top = r.removeFromTop (28);
+        on.setBounds (top.removeFromLeft (70));
+        reset.setBounds (top.removeFromRight (90));
+        mix.setBounds (top.removeFromRight (300).withTrimmedLeft (40));
         heading.setBounds (top);
-        curve = r.removeFromTop (90);
-        const int w = r.getWidth() / 5;
-        for (int b = 0; b < 5; ++b)
-        {
-            auto c = r.removeFromLeft (w).reduced (4, 2);
-            label[b].setBounds (c.removeFromTop (20));
-            freq[b].setBounds (c.removeFromTop (28));
-            boost[b].setBounds (c.removeFromTop (28));
-        }
+        r.removeFromTop (6);
+        auto side = r.removeFromRight (340);
+        curve = r.withTrimmedBottom (14).withTrimmedRight (8);
+        auto row = side.removeFromTop (30);
+        for (int b = 1; b < 7; ++b) band[b].setBounds (row.removeFromLeft (56).reduced (2));
+        for (auto* s : { &gain, &width, &freq }) s->setBounds (side.removeFromTop (30).withTrimmedLeft (80));
+        shelf.setBounds (side.removeFromTop (26));
+        auto low = side.removeFromTop (30);
+        lc.setBounds (low.removeFromLeft (110));
+        lcFreq.setBounds (low);
+        auto high = side.removeFromTop (30);
+        hc.setBounds (high.removeFromLeft (110));
+        hcFreq.setBounds (high);
     }
 
     Strip* target = nullptr;
+    int selected = 2, dragging = -1;
     Rectangle<int> curve;
-    Label heading, label[5];
-    Slider freq[5], boost[5];
-    ToggleButton on { "EQ activado" };
+    Label heading;
+    OwnedArray<Label> labels;
+    TextButton band[8], reset { "Reset" };
+    Slider gain, width, freq, lcFreq, hcFreq, mix;
+    ToggleButton on { "ON" }, lc { "Corte bajo" }, hc { "Corte alto" }, shelf { "Shelving" };
 };
 
 struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
@@ -530,10 +741,12 @@ struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
         tabs[3].onClick = [this] { eq.setVisible (tabs[3].getToggleState()); resized(); };
         eq.setTarget (strips[0]);
         devices.addChangeListener (this);
+        for (int i = 0; i < numStrips; ++i) strips[i]->load (*s, "strip" + String (i));
         for (auto* st : strips) st->refreshIO();
+        logo = ImageCache::getFromFile (File::getSpecialLocation (File::currentExecutableFile).getSiblingFile ("logo.png"));
         devices.addAudioCallback (this);
         startTimerHz (20);
-        setSize (numStrips * stripWidth, 700);
+        setSize (1440, 900);
     }
 
     ~Console() override
@@ -541,6 +754,7 @@ struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
         devices.removeAudioCallback (this);
         devices.removeChangeListener (this);
         auto* s = props.getUserSettings();
+        for (int i = 0; i < numStrips; ++i) strips[i]->save (*s, "strip" + String (i));
         if (auto xml = list.createXml())        s->setValue ("plugins", xml.get());
         if (auto xml = devices.createStateXml()) s->setValue ("audio", xml.get());
     }
@@ -564,28 +778,47 @@ struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
         for (auto* s : strips) s->process (in, numIn, out, numOut, len, anySolo, buses);
     }
 
-    void changeListenerCallback (ChangeBroadcaster*) override { for (auto* s : strips) s->refreshIO(); }
+    void changeListenerCallback (ChangeBroadcaster*) override { for (auto* s : strips) s->refreshIO(); repaint(); }
     void timerCallback() override { for (auto* s : strips) s->repaint(); }
+
+    void paint (Graphics& g) override
+    {
+        g.fillAll (bg);
+        g.setColour (Colour (0xff161a21));
+        g.fillRect (0, 0, getWidth(), 64);
+        g.setColour (Colours::whitesmoke);
+        g.setFont (18.0f);
+        if (logo.isValid()) g.drawImageWithin (logo, 16, 6, 180, 52, RectanglePlacement::xLeft | RectanglePlacement::onlyReduceInSize);
+        else                g.drawText ("Consola Virtual", 16, 8, 200, 28, Justification::centredLeft);
+        g.setFont (12.0f);
+        g.setColour (Colour (0xff7ee0a1));
+        if (auto* d = devices.getCurrentAudioDevice())
+            g.drawFittedText (d->getName() + " - " + String (d->getCurrentSampleRate() / 1000.0, 1) + " kHz - "
+                              + String (d->getCurrentBufferSizeSamples()), 16, 40, 260, 20, Justification::centredLeft, 1);
+    }
 
     void resized() override
     {
         auto r = getLocalBounds();
-        auto top = r.removeFromTop (40);
-        audioButton.setBounds (top.removeFromLeft (160).reduced (5));
-        scanButton.setBounds (top.removeFromLeft (160).reduced (5));
-        panelButton.setBounds (top.removeFromLeft (160).reduced (5));
-        for (auto& b : tabs) b.setBounds (top.removeFromLeft (110).reduced (3, 5));
-        if (eq.isVisible()) eq.setBounds (r.removeFromBottom (230));
+        auto top = r.removeFromTop (64);
+        top.removeFromLeft (280);
+        top.reduce (0, 8);
+        const int bw = jmin (130, top.getWidth() / 7);
+        for (auto& b : tabs) b.setBounds (top.removeFromLeft (bw).reduced (3, 2));
+        for (auto* b : { &scanButton, &audioButton, &panelButton }) b->setBounds (top.removeFromLeft (bw).reduced (3, 2));
+        if (eq.isVisible()) eq.setBounds (r.removeFromBottom (310));
         view.setBounds (r);
-        rack.setSize (numStrips * stripWidth, jmax (580, r.getHeight() - view.getScrollBarThickness()));
+        const int w = jmax (116, r.getWidth() / numStrips);
+        rack.setSize (w * numStrips, jmax (580, r.getHeight() - view.getScrollBarThickness()));
         auto area = rack.getLocalBounds();
-        for (auto* s : strips) s->setBounds (area.removeFromLeft (stripWidth));
+        for (auto* s : strips) s->setBounds (area.removeFromLeft (w));
     }
 
     ApplicationProperties props;
     AudioDeviceManager devices;
     AudioPluginFormatManager formats;
     KnownPluginList list;
+    Image logo;
     Component rack;
     Buses buses;
     EqPanel eq;
@@ -605,6 +838,7 @@ struct MainWindow : DocumentWindow
         setResizable (true, false);
         centreWithSize (getWidth(), getHeight());
         setVisible (true);
+        setFullScreen (true);
     }
     void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
 };
