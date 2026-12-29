@@ -107,6 +107,18 @@ struct Strip : Component
 
         for (auto* c : std::initializer_list<Component*> { &name, &input, &fader, &mute, &solo, &output })
             addAndMakeVisible (c);
+        pan.setSliderStyle (Slider::LinearHorizontal);
+        pan.setTextBoxStyle (Slider::TextBoxBelow, true, 60, 16);
+        pan.textFromValueFunction = [] (double v)
+        {
+            const int amount = roundToInt (v * 100.0);
+            return amount == 0 ? String ("C") : String (amount < 0 ? "L " : "R ") + String (std::abs (amount));
+        };
+        pan.setRange (-1.0, 1.0, 0.01);
+        pan.setDoubleClickReturnValue (true, 0.0);
+        pan.onValueChange = [this] { panPos = (float) pan.getValue(); };
+        addChildComponent (pan);
+        pan.setVisible (bus < 0 || bus == 2);
         for (auto* c : std::initializer_list<Component*> { &input, &solo }) c->setVisible (bus < 0);
         output.setVisible (bus >= 0);
         setView (0);
@@ -216,24 +228,107 @@ struct Strip : Component
         });
     }
 
-    void save (PropertiesFile& f, const String& key)
+    std::unique_ptr<XmlElement> save()
     {
-        f.setValue (key + "name", title());
-        f.setValue (key + "colour", colour.toString());
-        f.setValue (key + "in", inCh.load());
-        f.setValue (key + "inSt", isStereo.load());
-        f.setValue (key + "out", outCh.load());
-        f.setValue (key + "outSt", outStereo.load());
+        auto x = std::make_unique<XmlElement> ("C");
+        x->setAttribute ("name", title());
+        x->setAttribute ("colour", colour.toString());
+        x->setAttribute ("in", inCh.load());      x->setAttribute ("inSt", (int) isStereo.load());
+        x->setAttribute ("out", outCh.load());    x->setAttribute ("outSt", (int) outStereo.load());
+        for (int i = 0; i < 3; ++i) x->setAttribute ("db" + String (i), db[i]);
+        x->setAttribute ("mute", (int) muted.load());  x->setAttribute ("solo", (int) soloed.load());
+        x->setAttribute ("main", (int) mainOn.load()); x->setAttribute ("pan", pan.getValue());
+        for (int i = 0; i < 2; ++i)
+        {
+            x->setAttribute ("bus" + String (i), (int) busOn[i].load());
+            x->setAttribute ("pre" + String (i), (int) pre[i].load());
+        }
+        x->setAttribute ("eqOn", (int) eqOn.load());  x->setAttribute ("mix", mix.load());
+        x->setAttribute ("lc", (int) lowCut);         x->setAttribute ("hc", (int) highCut);
+        x->setAttribute ("ls", (int) lShelf);         x->setAttribute ("hs", (int) hShelf);
+        StringArray eqValues;
+        for (int b = 0; b < 8; ++b) eqValues.add (String (freq[b]) + " " + String (boost[b]) + " " + String (q[b]));
+        x->setAttribute ("eq", eqValues.joinIntoString (" "));
+
+        for (auto& p : plugins)
+        {
+            auto* e = x->createNewChildElement ("P");
+            MemoryBlock state;
+            p->getStateInformation (state);
+            e->setAttribute ("state", state.toBase64Encoding());
+            e->setAttribute ("bypass", (int) p->isSuspended());
+            e->addChildElement (p->getPluginDescription().createXml().release());
+        }
+        return x;
     }
 
-    void load (PropertiesFile& f, const String& key)
+    // Devuelve los plugins que no se pudieron cargar
+    StringArray load (const XmlElement& x)
     {
-        name.setButtonText (f.getValue (key + "name", title()));
-        colour = Colour::fromString (f.getValue (key + "colour", colour.toString()));
-        inCh = f.getIntValue (key + "in", inCh);
-        isStereo = f.getBoolValue (key + "inSt", false);
-        outCh = f.getIntValue (key + "out", outCh);
-        outStereo = f.getBoolValue (key + "outSt", bus >= 0);
+        name.setButtonText (x.getStringAttribute ("name", title()));
+        colour = Colour::fromString (x.getStringAttribute ("colour", colour.toString()));
+        inCh = x.getIntAttribute ("in", -1);    isStereo = x.getBoolAttribute ("inSt");
+        outCh = x.getIntAttribute ("out", -1);  outStereo = x.getBoolAttribute ("outSt");
+        for (int i = 0; i < 3; ++i) db[i] = x.getDoubleAttribute ("db" + String (i));
+        gain = Decibels::decibelsToGain ((float) db[0], -60.0f);
+        for (int i = 0; i < 2; ++i)
+        {
+            send[i] = Decibels::decibelsToGain ((float) db[i + 1], -60.0f);
+            busOn[i] = x.getBoolAttribute ("bus" + String (i));
+            pre[i] = x.getBoolAttribute ("pre" + String (i), true);
+        }
+        muted = x.getBoolAttribute ("mute");    soloed = x.getBoolAttribute ("solo");
+        mainOn = x.getBoolAttribute ("main", true);
+        pan.setValue (x.getDoubleAttribute ("pan"), sendNotificationSync);
+        mute.setToggleState (muted, dontSendNotification);
+        solo.setToggleState (soloed, dontSendNotification);
+        toMain.setToggleState (mainOn, dontSendNotification);
+        toB1.setToggleState (busOn[0], dontSendNotification);
+        toB2.setToggleState (busOn[1], dontSendNotification);
+
+        eqOn = x.getBoolAttribute ("eqOn", true);
+        mix = (float) x.getDoubleAttribute ("mix", 1.0);
+        lowCut = x.getBoolAttribute ("lc");     highCut = x.getBoolAttribute ("hc");
+        lShelf = x.getBoolAttribute ("ls", true); hShelf = x.getBoolAttribute ("hs", true);
+        auto v = StringArray::fromTokens (x.getStringAttribute ("eq"), " ", "");
+        if (v.size() == 24)
+            for (int b = 0; b < 8; ++b)
+            {
+                freq[b] = v[b * 3].getFloatValue();
+                boost[b] = v[b * 3 + 1].getFloatValue();
+                q[b] = v[b * 3 + 2].getFloatValue();
+            }
+        updateEq();
+
+        windows.clear();
+        std::vector<std::unique_ptr<AudioPluginInstance>> fresh, old;
+        StringArray missing;
+        for (auto* e : x.getChildWithTagNameIterator ("P"))
+        {
+            PluginDescription d;
+            auto* dx = e->getFirstChildElement();
+            if (dx == nullptr || ! d.loadFromXml (*dx)) continue;
+            String error;
+            auto p = formats.createPluginInstance (d, rate, block, error);
+            if (p == nullptr) { missing.add (title() + ": " + d.name); continue; }
+            MemoryBlock state;
+            if (state.fromBase64Encoding (e->getStringAttribute ("state")))
+                p->setStateInformation (state.getData(), (int) state.getSize());
+            p->prepareToPlay (rate, block);
+            p->suspendProcessing (e->getBoolAttribute ("bypass"));
+            fresh.push_back (std::move (p));
+        }
+        {
+            const ScopedLock sl (lock);
+            old.swap (plugins);
+            plugins.swap (fresh);
+        }
+        windows.resize (plugins.size());
+        updateSlots();
+        refreshIO();
+        setView (view);
+        repaint();
+        return missing;
     }
 
     void prepare (double sr, int bs)
@@ -279,25 +374,35 @@ struct Strip : Component
 
         const float m = muted ? 0.0f : 1.0f;
         const float peak = scratch.getMagnitude (0, n);
-        auto sendTo = [&] (int dest, float target)
+        const float position = panPos;
+        const float side[2] { jmin (1.0f, 1.0f - position), jmin (1.0f, 1.0f + position) };
+        auto sendTo = [&] (int dest, float target, bool panned)
         {
             for (int c = 0; c < 2; ++c)
-                buses.mix[dest].addFromWithRamp (c, 0, scratch.getReadPointer (c), n, last[dest], target);
-            last[dest] = target;
+            {
+                const float t = target * (panned ? side[c] : 1.0f);
+                buses.mix[dest].addFromWithRamp (c, 0, scratch.getReadPointer (c), n, lastSend[dest][c], t);
+                lastSend[dest][c] = t;
+            }
         };
 
         if (bus < 0)
         {
             for (int b = 0; b < 2; ++b)
-                sendTo (b, busOn[b] ? m * send[b] * (pre[b] ? 1.0f : gain.load()) : 0.0f);
-            sendTo (2, mainOn && (! anySolo || soloed) ? m * gain : 0.0f);
-            level = peak * last[2];
+                sendTo (b, busOn[b] ? m * send[b] * (pre[b] ? 1.0f : gain.load()) : 0.0f, ! pre[b]);
+            const float toMix = mainOn && (! anySolo || soloed) ? m * gain : 0.0f;
+            sendTo (2, toMix, true);
+            level = peak * toMix;
         }
         else
         {
             const float g = m * gain;
-            scratch.applyGainRamp (0, n, last[0], g);
-            last[0] = g;
+            for (int c = 0; c < 2; ++c)
+            {
+                const float t = g * side[c];
+                scratch.applyGainRamp (c, 0, n, lastSend[0][c], t);
+                lastSend[0][c] = t;
+            }
             level = peak * g;
             const int o = outCh;
             for (int c = 0; c < 2; ++c)
@@ -424,6 +529,7 @@ struct Strip : Component
         auto b = r.removeFromBottom (30);
         mute.setBounds (b.removeFromLeft (b.getWidth() / 2).reduced (2));
         solo.setBounds (b.reduced (2));
+        pan.setBounds (r.removeFromTop (38));
         r.removeFromRight (22);
         fader.setBounds (r);
     }
@@ -454,7 +560,9 @@ private:
     int view = 0;
     std::atomic<float> send[2] { 1.0f, 1.0f };
     std::atomic<bool> mainOn { true }, busOn[2] { false, false }, pre[2] { true, true };
-    float last[3] {};
+    float lastSend[3][2] {};
+    Slider pan;
+    std::atomic<float> panPos { 0.0f };
     ComboBox input, output;
     Slider fader;
     Slot slots[numSlots];
@@ -741,10 +849,15 @@ struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
         tabs[3].onClick = [this] { eq.setVisible (tabs[3].getToggleState()); resized(); };
         eq.setTarget (strips[0]);
         devices.addChangeListener (this);
-        for (int i = 0; i < numStrips; ++i) strips[i]->load (*s, "strip" + String (i));
         for (auto* st : strips) st->refreshIO();
         logo = ImageCache::getFromFile (File::getSpecialLocation (File::currentExecutableFile).getSiblingFile ("logo.png"));
         devices.addAudioCallback (this);
+        // Mantener Shift al abrir evita restaurar la ultima sesion
+        if (! ModifierKeys::getCurrentModifiersRealtime().isShiftDown()) readScene (autoFile());
+        saveButton.onClick = [this] { chooseScene (true); };
+        loadButton.onClick = [this] { chooseScene (false); };
+        addAndMakeVisible (saveButton);
+        addAndMakeVisible (loadButton);
         startTimerHz (20);
         setSize (1440, 900);
     }
@@ -754,7 +867,7 @@ struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
         devices.removeAudioCallback (this);
         devices.removeChangeListener (this);
         auto* s = props.getUserSettings();
-        for (int i = 0; i < numStrips; ++i) strips[i]->save (*s, "strip" + String (i));
+        writeScene (autoFile());
         if (auto xml = list.createXml())        s->setValue ("plugins", xml.get());
         if (auto xml = devices.createStateXml()) s->setValue ("audio", xml.get());
     }
@@ -781,6 +894,46 @@ struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
     void changeListenerCallback (ChangeBroadcaster*) override { for (auto* s : strips) s->refreshIO(); repaint(); }
     void timerCallback() override { for (auto* s : strips) s->repaint(); }
 
+    File autoFile() { return props.getUserSettings()->getFile().getSiblingFile ("ultima.escena"); }
+
+    bool writeScene (const File& f)
+    {
+        XmlElement x ("Escena");
+        for (auto* s : strips) x.addChildElement (s->save().release());
+        return x.writeTo (f);
+    }
+
+    void readScene (const File& f)
+    {
+        auto x = parseXML (f);
+        if (x == nullptr || ! x->hasTagName ("Escena")) return;
+        StringArray missing;
+        int i = 0;
+        for (auto* e : x->getChildWithTagNameIterator ("C"))
+            if (i < strips.size()) missing.addArray (strips[i++]->load (*e));
+        eq.refresh();
+        if (! missing.isEmpty())
+            AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Plugins no cargados",
+                                              missing.joinIntoString ("\n"));
+    }
+
+    void chooseScene (bool saving)
+    {
+        chooser = std::make_unique<FileChooser> (saving ? "Guardar escena" : "Cargar escena",
+                      File::getSpecialLocation (File::userDocumentsDirectory), "*.escena");
+        const int flags = FileBrowserComponent::canSelectFiles
+                        | (saving ? FileBrowserComponent::saveMode | FileBrowserComponent::warnAboutOverwriting
+                                  : FileBrowserComponent::openMode);
+        chooser->launchAsync (flags, [this, saving] (const FileChooser& c)
+        {
+            auto f = c.getResult();
+            if (f == File()) return;
+            if (! saving) readScene (f);
+            else if (! writeScene (f.withFileExtension ("escena")))
+                AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "Error", "No se pudo guardar la escena.");
+        });
+    }
+
     void paint (Graphics& g) override
     {
         g.fillAll (bg);
@@ -803,9 +956,9 @@ struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
         auto top = r.removeFromTop (64);
         top.removeFromLeft (280);
         top.reduce (0, 8);
-        const int bw = jmin (130, top.getWidth() / 7);
+        const int bw = jmin (130, top.getWidth() / 9);
         for (auto& b : tabs) b.setBounds (top.removeFromLeft (bw).reduced (3, 2));
-        for (auto* b : { &scanButton, &audioButton, &panelButton }) b->setBounds (top.removeFromLeft (bw).reduced (3, 2));
+        for (auto* b : { &saveButton, &loadButton, &scanButton, &audioButton, &panelButton }) b->setBounds (top.removeFromLeft (bw).reduced (3, 2));
         if (eq.isVisible()) eq.setBounds (r.removeFromBottom (310));
         view.setBounds (r);
         const int w = jmax (116, r.getWidth() / numStrips);
@@ -819,6 +972,8 @@ struct Console : Component, AudioIODeviceCallback, ChangeListener, Timer
     AudioPluginFormatManager formats;
     KnownPluginList list;
     Image logo;
+    std::unique_ptr<FileChooser> chooser;
+    TextButton saveButton { "Guardar escena" }, loadButton { "Cargar escena" };
     Component rack;
     Buses buses;
     EqPanel eq;
