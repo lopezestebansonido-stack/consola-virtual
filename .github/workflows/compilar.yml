@@ -5,7 +5,14 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -B build
+      - name: Descargar ASIO SDK
+        run: |
+          Invoke-WebRequest https://www.steinberg.net/asiosdk -OutFile asio.zip
+          Expand-Archive asio.zip asio
+          $h = Get-ChildItem asio -Recurse -Filter iasiodrv.h | Select-Object -First 1
+          $dir = $h.Directory.Parent.FullName -replace '\\','/'
+          echo "ASIO_DIR=$dir" >> $env:GITHUB_ENV
+      - run: cmake -B build "-DASIO_SDK_DIR=$env:ASIO_DIR"
       - run: cmake --build build --config Release
       - uses: actions/upload-artifact@v4
         with:
